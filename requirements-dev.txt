@@ -4,3 +4,6 @@ pytest==8.3.4
 pytest-asyncio==0.25.2
 httpx==0.28.1
 PyYAML==6.0.2
+# Fuer die Tests von GET /metrics: dafuer wird die echte App geladen.
+fastapi==0.115.6
+prometheus-client==0.27.0

@@ -76,6 +76,11 @@ services:
       AIMON_SEND_RAW_QUERIES: ${AIMON_SEND_RAW_QUERIES:-false}
       AIMON_SEND_QUERY_HASH: ${AIMON_SEND_QUERY_HASH:-true}
       AIMON_QUERY_HASH_SALT: ${AIMON_QUERY_HASH_SALT:-}
+      # Prometheus holt GET /metrics auf demselben Port ab. Nur noetig, wenn
+      # uvicorn mit mehreren Workern laeuft - das Image startet einen. Dann
+      # muss der Pfad im tmpfs liegen (read_only: true) und ist bei jedem
+      # Containerstart leer, sonst zaehlten tote Worker weiter mit.
+      PROMETHEUS_MULTIPROC_DIR: ${PROMETHEUS_MULTIPROC_DIR:-}
     networks:
       - core
       # Fuer die Telemetrie an aimonitor. ACHTUNG: damit hat der Gateway

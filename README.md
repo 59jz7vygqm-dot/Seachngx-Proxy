@@ -37,6 +37,10 @@ Personenbezug erreichen das Internet nicht.
 Reihenfolge pro Anfrage: **Filter → Cache → SearXNG → WebProxy**.
 Geloggt wird erst *nach* dem Filter.
 
+`GET /metrics` für Prometheus beantwortet der `gateway` selbst, auf demselben
+Port, den auch OpenWebUI anspricht. Der Abruf geht weder an den Filter noch
+an SearXNG und zählt nicht als Suchanfrage.
+
 ### Warum so und nicht wie im ursprünglichen Entwurf
 
 | Entwurf | Problem | Hier |
@@ -308,14 +312,100 @@ geloggt.
 {"telemetry": {"enabled": true, "queued": 12, "backoff_s": 0.0, "last_error": null, "dropped_total": 0}}
 ```
 
+## Metriken für Prometheus
+
+`GET /metrics` im Prometheus-Textformat, auf demselben Port wie die Suche.
+Der Gateway beantwortet den Abruf selbst: er geht nie an SearXNG, nie an den
+Filter, zählt nicht als Suchanfrage und löst keine Suche aus. Braucht keine
+Einstellung, ist immer an.
+
+```bash
+curl -s http://127.0.0.1:8888/metrics
+make metrics            # dasselbe, liest EDGE_BIND/EDGE_PORT aus der .env
+make metrics requests   # nur Zeitreihen mit 'requests' im Namen
+```
+
+Scrape-Konfiguration:
+
+```yaml
+scrape_configs:
+  - job_name: searxng-privacy-proxy
+    scrape_interval: 10s
+    static_configs:
+      - targets: ["proxy-host-01:8888"]
+```
+
+| Metrik | Typ | Labels |
+|---|---|---|
+| `searxproxy_info` | Gauge, immer 1 | `version` |
+| `searxproxy_start_time_seconds` | Gauge | – |
+| `searxproxy_requests_total` | Counter | `action` = `allowed` \| `sanitized` \| `blocked` \| `error` |
+| `searxproxy_rule_hits_total` | Counter | `action` = `sanitized` \| `blocked`, `category`, `rule` |
+| `searxproxy_filter_errors_total` | Counter | – |
+| `searxproxy_upstream_errors_total` | Counter | `reason` = `timeout` \| `connection` \| `http_status` \| `other` |
+| `searxproxy_upstream_up` | Gauge | – |
+| `searxproxy_upstream_duration_seconds` | Histogram | – |
+| `searxproxy_filter_duration_seconds` | Histogram | – |
+| `searxproxy_query_length_chars` | Histogram | – |
+
+Einheit ist durchgehend die Sekunde. Es gibt keine fertigen Raten,
+Prozentwerte oder Durchschnitte — die rechnet Prometheus selbst.
+
+### Was in den Metriken nicht steht
+
+Dieselbe Linie wie bei der aimonitor-Meldung, nur schärfer: hier gibt es
+**auch keinen Query-Hash**. Ein Hash einer kurzen Suchanfrage ist
+durchprobierbar und damit kein Schutz; die aimonitor-Meldung schickt ihn an
+einen Endpunkt mit Token, `/metrics` liegt offen auf dem Port.
+
+Nicht enthalten: Suchtext (weder Original noch geschwärzt), Hashes davon,
+Treffertexte, Client-IPs, Benutzernamen, Session-IDs. Vom Suchtext bleibt
+genau eine Zahl: seine Länge in Zeichen, als Histogramm über alle Anfragen.
+
+Labels tragen ausschließlich feste Werte: die vier Aktionen, die
+Fehlergründe, die Kategorien aus `categories.py` und die Regelnamen des
+Filters. Dass in `rule` kein Suchtext steht, garantiert der Filter —
+`Finding.rule` wird aus Quelle und Entity-Typ gebildet oder ist ein fester
+Literal aus der `policy.yml`. Der Gateway zieht einen zweiten Zaun ein:
+fester Zeichenvorrat, 64 Zeichen, höchstens 200 verschiedene Regelnamen,
+danach `other`.
+
+### Worauf man achten muss
+
+- **Der Endpunkt ist offen.** Wer Port 8888 erreicht, kann ihn abrufen —
+  genau wie `/search`, das ebenfalls keine Authentifizierung hat. Soll nur
+  der Prometheus-Server ran: Einschränkung in `edge/nginx.conf` oder eine
+  Firewall-Regel.
+- **`searxproxy_requests_total{action="error"}` und `errors_total` in der
+  aimonitor-Meldung sind nicht dieselbe Zahl.** Scheitert SearXNG, ist das
+  Endergebnis für den Aufrufer ein Fehler (HTTP 502) und zählt hier als
+  `error`. Die aimonitor-Meldung zählt dieselbe Anfrage weiter als
+  `allowed`/`redacted`, damit dort `allowed + blocked + redacted + errors =
+  requests` aufgeht. Beides ist gewollt, keines ist falsch.
+- **`sum(rule_hits_total)` ist nicht die Zahl der Anfragen.** Das Label
+  `action` sagt dort, was die *Regel* bewirkt hat, nicht wie die Anfrage
+  endete. Eine Anfrage kann mehrere Treffer haben, und eine blockierte
+  Anfrage, in der zusätzlich geschwärzt wurde, zählt in beide Richtungen.
+- **`searxproxy_upstream_up` fehlt bis zur ersten echten Anfrage an
+  SearXNG.** Eine `0` wäre die Aussage „SearXNG ist unten" — die hat vorher
+  niemand gemessen. Cache-Treffer setzen den Wert nicht, sie fragen SearXNG
+  nicht.
+- **Die Histogramme messen nur Erfolge.** Ein Timeout ist keine Antwortzeit;
+  er würde die Verteilung verschieben. Gescheiterte Aufrufe stehen in
+  `upstream_errors_total` bzw. `filter_errors_total`.
+- **Mehrere Worker.** Das Image startet uvicorn mit einem Prozess, damit
+  stimmen die Werte von selbst. Wer `--workers` setzt, muss zusätzlich
+  `PROMETHEUS_MULTIPROC_DIR` auf einen Pfad im tmpfs setzen; dann sammelt
+  `prometheus_client` über alle Worker ein.
+
 ## Tests
 
 ```bash
 make test
 ```
 
-95 Unit-Tests auf Policy-Auswertung, deutsche Erkenner, Schwärzung,
-Cache-Schlüssel, Log-Modi und Telemetrie. Laufen ohne Docker und ohne NLP-Modelle, weil
+130 Unit-Tests auf Policy-Auswertung, deutsche Erkenner, Schwärzung,
+Cache-Schlüssel, Log-Modi, Telemetrie und Metriken. Laufen ohne Docker und ohne NLP-Modelle, weil
 `filterd/pii/policy.py` und `filterd/pii/recognizers_de.py` bewusst frei
 von Presidio-Importen sind.
 
@@ -352,6 +442,10 @@ Ehrlich gesagt, damit niemand mehr erwartet als da ist:
   nicht tut, garantiert der Code (`telemetry.py` sendet Zähler und
   Metadaten, kein `query_raw` ohne ausdrücklichen Schalter), nicht mehr das
   Netz.
+- **`/metrics` hat keine Authentifizierung.** Wer den Port erreicht, kann
+  die Zähler lesen — wie viel gesucht und wie oft geblockt wurde, und über
+  welche Regeln. Suchtext steht nicht drin (siehe oben), aber die Zahlen
+  verraten Nutzungsverhalten. Genau wie `/search`, das ebenfalls offen ist.
 
 ## Struktur
 
@@ -365,6 +459,7 @@ gateway/gw/
   cache.py                  Hash-Schlüssel, Valkey
   logging_setup.py          Log-Modi für Queries
   telemetry.py              Zähler, Warteschlange, Versand an aimonitor
+  metrics.py                Prometheus-Zähler, GET /metrics
   categories.py             Erkenner-Typ -> Monitoring-Kategorie
   __main__.py               CLI: --aimon-test
 filterd/pii/
@@ -376,4 +471,5 @@ config/searxng/             SearXNG-Konfiguration (Template)
 config/tinyproxy/           Egress-Proxy
 scripts/init.sh             Erstkonfiguration
 scripts/verify.sh           Integrationsprüfung
+scripts/metrics.sh          GET /metrics vom laufenden Stack holen
 ```

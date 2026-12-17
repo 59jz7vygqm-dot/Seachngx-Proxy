@@ -4,7 +4,7 @@ import os
 import socket
 from dataclasses import dataclass
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 _VALID_BLOCK_RESPONSES = ("inform", "empty", "error")
 _VALID_LOG_MODES = ("none", "redacted", "hashed", "raw")

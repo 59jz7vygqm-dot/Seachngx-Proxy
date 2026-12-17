@@ -123,6 +123,36 @@ except Exception:
     esac
 fi
 
+echo "7) Prometheus-Endpunkt"
+body=$(curl -fsS "$URL/metrics" 2>/dev/null)
+if [ -z "$body" ]; then
+    fail "/metrics antwortet nicht"
+else
+    missing=""
+    for metric in searxproxy_info searxproxy_start_time_seconds \
+                  searxproxy_requests_total searxproxy_filter_errors_total \
+                  searxproxy_upstream_errors_total; do
+        echo "$body" | grep -q "^$metric" || missing="$missing $metric"
+    done
+    if [ -n "$missing" ]; then
+        fail "Metriken fehlen:$missing"
+    else
+        ok "antwortet mit $(echo "$body" | grep -c '^searxproxy_') Zeitreihen"
+    fi
+
+    # Der Suchtext aus Pruefung 3 und 4 darf dort nirgends auftauchen -
+    # weder im Klartext noch als Hash.
+    leak=""
+    for token in thomas berger 0171 chef debian; do
+        echo "$body" | grep -qi "$token" && leak="$leak $token"
+    done
+    if [ -n "$leak" ]; then
+        fail "Suchtext in /metrics gefunden:$leak"
+    else
+        ok "kein Suchtext in /metrics"
+    fi
+fi
+
 echo
 if [ "$fails" -eq 0 ]; then
     echo "alles gruen"

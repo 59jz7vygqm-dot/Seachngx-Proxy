@@ -13,12 +13,13 @@ from contextlib import asynccontextmanager
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 
 from .cache import Cache, cache_key
 from .clients import FilterClient, SearxClient
 from .config import settings
 from .logging_setup import emit, query_for_log, setup
+from .metrics import Metrics, upstream_reason
 from .responses import block_response, empty_response
 from .sanitize import sanitize_results
 from .telemetry import (
@@ -33,6 +34,12 @@ setup()
 settings.validate()
 
 state: dict = {}
+
+# Bewusst beim Import und nicht im Lifespan: start_time_seconds soll den
+# Prozessstart nennen, und /metrics soll auch dann antworten, wenn der
+# Lifespan noch laeuft oder ein Backend fehlt. Prometheus-Metriken sind
+# ohnehin prozessweit, ein Objekt pro Prozess ist also richtig.
+metrics = Metrics(settings.version)
 
 
 @asynccontextmanager
@@ -75,6 +82,22 @@ async def healthz() -> dict:
     }
 
 
+@app.get("/metrics")
+def metrics_endpoint() -> Response:
+    """Prometheus-Endpunkt. Wird vom Proxy selbst beantwortet.
+
+    Bewusst kein 'async def': generate_latest() ist synchron, und bei
+    mehreren Workern liest es mmap-Dateien von der Platte. Als normales 'def'
+    laeuft das im Threadpool und blockiert nicht die Event-Loop, in der
+    gleichzeitig Suchanfragen haengen.
+
+    Der Abruf liest nur Werte. Er zaehlt nicht als Suchanfrage, geht nicht an
+    den Filter und loest keine Anfrage an SearXNG aus.
+    """
+    body, content_type = metrics.render()
+    return Response(content=body, media_type=content_type)
+
+
 def _action_of(decision: dict) -> str:
     """Filter-Aktion auf die Telemetrie-Aktion abbilden.
 
@@ -94,9 +117,14 @@ async def _handle(
     tel: Telemetry = state["telemetry"]
 
     q = (q or "").strip()
+    # Einmal pro Anfrage, vor allen Verzweigungen. Die Laenge ist die einzige
+    # Eigenschaft der Anfrage, die in die Metriken geht.
+    metrics.observe_query_length(len(q))
+
     if not q:
         # Zaehlt als durchgelassen: nichts gefiltert, nichts verschickt.
         tel.record(ACTION_ALLOWED, query="")
+        metrics.observe_request(ACTION_ALLOWED)
         return JSONResponse(empty_response(""))
     if len(q) > settings.max_query_len:
         emit("gateway.reject", request_id=request_id, reason="query_too_long", length=len(q))
@@ -106,12 +134,14 @@ async def _handle(
             category="request_rejected",
             rule="gateway.max_query_len",
         )
+        metrics.observe_request(ACTION_ERROR)
         raise HTTPException(status_code=413, detail="Suchanfrage zu lang")
 
     language = params.get("language") or settings.default_language
     lang_code = str(language).split("-")[0].lower()
 
     # 1) Filter. Faellt er aus, wird NICHT gesucht - fail closed.
+    t_filter = time.perf_counter()
     try:
         decision = await state["filter"].analyze(q, lang_code)
     except (httpx.HTTPError, ValueError) as exc:
@@ -122,10 +152,16 @@ async def _handle(
             category="filter_unavailable",
             rule="filter.unavailable",
         )
+        # Keine Dauer messen: ein fehlgeschlagener Aufruf ist keine Filterung,
+        # und ein Timeout wuerde das Histogramm nach oben ziehen.
+        metrics.observe_filter_error()
+        metrics.observe_request(ACTION_ERROR)
         raise HTTPException(
             status_code=503,
             detail="Datenschutzfilter nicht erreichbar - Suche abgebrochen",
         ) from exc
+    metrics.observe_filter_duration(time.perf_counter() - t_filter)
+    metrics.observe_rule_hits(decision)
 
     redacted = decision.get("redacted_text", "")
     log_query = query_for_log(q, redacted, settings.log_queries)
@@ -142,6 +178,7 @@ async def _handle(
             duration_ms=round((time.perf_counter() - t0) * 1000, 1),
         )
         tel.record(ACTION_BLOCKED, query=q, decision=decision)
+        metrics.observe_request(ACTION_BLOCKED)
         payload = block_response(redacted, blocking, settings.block_response)
         status = 422 if settings.block_response == "error" else 200
         return JSONResponse(
@@ -167,8 +204,10 @@ async def _handle(
             results=cached.get("number_of_results"),
             duration_ms=round((time.perf_counter() - t0) * 1000, 1),
         )
-        # Cache-Treffer: kein Upstream-Aufruf, also auch keine Upstream-Latenz.
+        # Cache-Treffer: kein Upstream-Aufruf, also auch keine Upstream-Latenz
+        # und kein neuer Wert fuer upstream_up.
         tel.record(_action_of(decision), query=q, decision=decision)
+        metrics.observe_request(_action_of(decision))
         return JSONResponse(
             cached, headers={"X-Privacy-Filter": "cache", "X-Request-Id": request_id}
         )
@@ -199,9 +238,18 @@ async def _handle(
             latency_ms=latency,
             reason=type(exc).__name__,
         )
+        # Fuer Prometheus ist das Endergebnis dieser Anfrage ein Fehler: der
+        # Aufrufer bekommt 502. Die aimonitor-Meldung zaehlt sie weiter als
+        # allowed/redacted, damit dort die Identitaet
+        # allowed + blocked + redacted + errors = requests aufgeht. Die beiden
+        # Zahlen unterscheiden sich also absichtlich.
+        metrics.observe_upstream_error(upstream_reason(exc))
+        metrics.observe_request(ACTION_ERROR)
         raise HTTPException(status_code=502, detail="SearXNG nicht erreichbar") from exc
 
-    upstream_ms = (time.perf_counter() - t_up) * 1000
+    upstream_seconds = time.perf_counter() - t_up
+    upstream_ms = upstream_seconds * 1000
+    metrics.observe_upstream_success(upstream_seconds)
     payload = sanitize_results(raw, settings.max_results, settings.max_content_len)
     payload["query"] = outbound
 
@@ -230,6 +278,7 @@ async def _handle(
         upstream_latency_ms=upstream_ms,
         upstream_status=200,
     )
+    metrics.observe_request(_action_of(decision))
     return JSONResponse(
         payload,
         headers={

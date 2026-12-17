@@ -1,4 +1,4 @@
-.PHONY: init up down build logs test verify probe aimon-test policy-reload clean
+.PHONY: init up down build logs test verify probe metrics aimon-test policy-reload clean
 
 init:          ## .env und SearXNG-settings.yml anlegen
 	@sh scripts/init.sh
@@ -20,6 +20,9 @@ test:          ## Unit-Tests (ohne Docker, ohne NLP-Modelle)
 
 verify:        ## Integrationspruefung gegen den laufenden Stack
 	@sh scripts/verify.sh
+
+metrics:       ## GET /metrics vom laufenden Stack holen
+	@sh scripts/metrics.sh
 
 aimon-test:    ## Beispiel-Payload an aimonitor senden (dry_run)
 	@sh scripts/aimon-test.sh
